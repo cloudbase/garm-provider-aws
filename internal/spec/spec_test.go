@@ -184,6 +184,48 @@ func TestExtraSpecsFromBootstrapData(t *testing.T) {
 			errString:      "subnet_id: Does not match pattern '^subnet-(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{17})$'",
 		},
 		{
+			name: "specs with subnet_ids",
+			input: params.BootstrapInstance{
+				ExtraSpecs: json.RawMessage(`{"subnet_ids": ["subnet-0a0a0a0a0a0a0a0a0", "subnet-12345678"]}`),
+			},
+			expectedOutput: &extraSpecs{
+				SubnetIDs: []string{"subnet-0a0a0a0a0a0a0a0a0", "subnet-12345678"},
+			},
+			errString: "",
+		},
+		{
+			name: "invalid format for subnet_ids",
+			input: params.BootstrapInstance{
+				ExtraSpecs: json.RawMessage(`{"subnet_ids": ["subnet-0a0a0a0a0a0a0a0a0", "subnet-1"]}`),
+			},
+			expectedOutput: nil,
+			errString:      "subnet_ids.1: Does not match pattern '^subnet-(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{17})$'",
+		},
+		{
+			name: "empty subnet_ids",
+			input: params.BootstrapInstance{
+				ExtraSpecs: json.RawMessage(`{"subnet_ids": []}`),
+			},
+			expectedOutput: nil,
+			errString:      "subnet_ids: Array must have at least 1 items",
+		},
+		{
+			name: "duplicate subnet_ids",
+			input: params.BootstrapInstance{
+				ExtraSpecs: json.RawMessage(`{"subnet_ids": ["subnet-12345678", "subnet-12345678"]}`),
+			},
+			expectedOutput: nil,
+			errString:      "subnet_ids: array items[0,1] must be unique",
+		},
+		{
+			name: "subnet_id and subnet_ids together",
+			input: params.BootstrapInstance{
+				ExtraSpecs: json.RawMessage(`{"subnet_id": "subnet-12345678", "subnet_ids": ["subnet-0a0a0a0a0a0a0a0a0"]}`),
+			},
+			expectedOutput: nil,
+			errString:      "subnet_id and subnet_ids are mutually exclusive",
+		},
+		{
 			name: "invalid type for subnet_id",
 			input: params.BootstrapInstance{
 				ExtraSpecs: json.RawMessage(`{"subnet_id": true}`),
@@ -645,6 +687,19 @@ func TestMergeExtraSpecs(t *testing.T) {
 				EnableBootDebug:  true,
 			},
 		},
+		{
+			name: "subnet_ids",
+			spec: &RunnerSpec{
+				SubnetID: "subnet_id",
+			},
+			extra: &extraSpecs{
+				SubnetIDs: []string{"subnet-0a0a0a0a0a0a0a0a0", "subnet-12345678"},
+			},
+			expected: &RunnerSpec{
+				SubnetID:  "subnet_id",
+				SubnetIDs: []string{"subnet-0a0a0a0a0a0a0a0a0", "subnet-12345678"},
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -653,4 +708,9 @@ func TestMergeExtraSpecs(t *testing.T) {
 			require.Equal(t, tt.expected, tt.spec)
 		})
 	}
+}
+
+func TestSubnets(t *testing.T) {
+	require.Equal(t, []string{"subnet-a"}, (&RunnerSpec{SubnetID: "subnet-a"}).Subnets())
+	require.Equal(t, []string{"subnet-b", "subnet-c"}, (&RunnerSpec{SubnetID: "subnet-a", SubnetIDs: []string{"subnet-b", "subnet-c"}}).Subnets())
 }

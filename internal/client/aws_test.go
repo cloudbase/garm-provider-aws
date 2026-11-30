@@ -17,11 +17,15 @@ package client
 
 import (
 	"context"
+	"net/http"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/cloudbase/garm-provider-aws/config"
 	"github.com/cloudbase/garm-provider-aws/internal/spec"
 	"github.com/cloudbase/garm-provider-common/params"
@@ -399,4 +403,147 @@ func TestCreateRunningInstance(t *testing.T) {
 	instance, err := awsCli.CreateRunningInstance(ctx, spec)
 	require.NoError(t, err)
 	require.Equal(t, instanceID, instance)
+}
+
+func newFallbackTestCli(t *testing.T) (*AwsCli, *MockComputeClient, *spec.RunnerSpec) {
+	t.Helper()
+	mockClient := new(MockComputeClient)
+	awsCli := &AwsCli{
+		cfg:    &config.Config{Region: "us-west-2", SubnetID: "subnet-00000000"},
+		client: mockClient,
+	}
+	runnerSpec := &spec.RunnerSpec{
+		Region: "us-west-2",
+		Tools: params.RunnerApplicationDownload{
+			OS:           aws.String("linux"),
+			Architecture: aws.String("amd64"),
+			DownloadURL:  aws.String("MockURL"),
+			Filename:     aws.String("garm-runner"),
+		},
+		BootstrapParams: params.BootstrapInstance{
+			Name:   "instance-name",
+			OSType: "linux",
+			Image:  "ami-12345678",
+			Flavor: "t2.micro",
+			PoolID: "poolID",
+		},
+		SubnetID:     "subnet-00000000",
+		SubnetIDs:    []string{"subnet-aaaaaaaa", "subnet-bbbbbbbb", "subnet-cccccccc"},
+		ControllerID: "controllerID",
+	}
+	mockClient.On("DescribeImages", mock.Anything, mock.Anything, mock.Anything).Return(&ec2.DescribeImagesOutput{
+		Images: []types.Image{{ImageId: aws.String("ami-12345678"), RootDeviceName: aws.String("/dev/abcd")}},
+	}, nil)
+	return awsCli, mockClient, runnerSpec
+}
+
+func inSubnet(subnetID string) interface{} {
+	return mock.MatchedBy(func(input *ec2.RunInstancesInput) bool {
+		return input.SubnetId != nil && *input.SubnetId == subnetID
+	})
+}
+
+func TestCreateRunningInstanceFallsBackOnCapacity(t *testing.T) {
+	ctx := context.Background()
+	awsCli, mockClient, runnerSpec := newFallbackTestCli(t)
+
+	var tokens []string
+	recordToken := func(args mock.Arguments) {
+		input := args.Get(1).(*ec2.RunInstancesInput)
+		if input.ClientToken != nil {
+			tokens = append(tokens, *input.ClientToken)
+		}
+		// Simulate the SDK's idempotency middleware, which writes the token it
+		// generates back into the input.
+		input.ClientToken = aws.String("token-" + *input.SubnetId)
+	}
+	iceErr := &smithy.GenericAPIError{Code: "InsufficientInstanceCapacity", Message: "no capacity"}
+	mockClient.On("RunInstances", ctx, inSubnet("subnet-aaaaaaaa"), mock.Anything).Run(recordToken).Return((*ec2.RunInstancesOutput)(nil), iceErr).Once()
+	mockClient.On("RunInstances", ctx, inSubnet("subnet-bbbbbbbb"), mock.Anything).Run(recordToken).Return(&ec2.RunInstancesOutput{
+		Instances: []types.Instance{{InstanceId: aws.String("i-bbbbbbbb")}},
+	}, nil).Once()
+
+	instance, err := awsCli.CreateRunningInstance(ctx, runnerSpec)
+	require.NoError(t, err)
+	require.Equal(t, "i-bbbbbbbb", instance)
+	require.Empty(t, tokens, "each attempt must start without a ClientToken")
+	mockClient.AssertNotCalled(t, "RunInstances", ctx, inSubnet("subnet-cccccccc"), mock.Anything)
+	mockClient.AssertExpectations(t)
+}
+
+func TestCreateRunningInstanceAllSubnetsOutOfCapacity(t *testing.T) {
+	ctx := context.Background()
+	awsCli, mockClient, runnerSpec := newFallbackTestCli(t)
+
+	last := len(runnerSpec.SubnetIDs) - 1
+	for i, subnetID := range runnerSpec.SubnetIDs {
+		// Every attempt but the last skips the SDK's capacity retries.
+		wantOptFns := 1
+		if i == last {
+			wantOptFns = 0
+		}
+		mockClient.On("RunInstances", ctx, inSubnet(subnetID), withOptFns(wantOptFns)).Return(
+			(*ec2.RunInstancesOutput)(nil), &smithy.GenericAPIError{Code: "InsufficientInstanceCapacity", Message: "no capacity"}).Once()
+	}
+
+	_, err := awsCli.CreateRunningInstance(ctx, runnerSpec)
+	require.ErrorContains(t, err, "no capacity in any subnet: subnet subnet-aaaaaaaa: ")
+	for _, subnetID := range runnerSpec.SubnetIDs {
+		require.ErrorContains(t, err, subnetID)
+	}
+	require.NotContains(t, err.Error(), "\n")
+	var apiErr smithy.APIError
+	require.ErrorAs(t, err, &apiErr)
+	mockClient.AssertExpectations(t)
+}
+
+func TestCreateRunningInstanceSingleSubnetOutOfCapacity(t *testing.T) {
+	ctx := context.Background()
+	awsCli, mockClient, runnerSpec := newFallbackTestCli(t)
+	runnerSpec.SubnetIDs = nil
+
+	mockClient.On("RunInstances", ctx, inSubnet("subnet-00000000"), withOptFns(0)).Return(
+		(*ec2.RunInstancesOutput)(nil), &smithy.GenericAPIError{Code: "InsufficientInstanceCapacity", Message: "no capacity"}).Once()
+
+	_, err := awsCli.CreateRunningInstance(ctx, runnerSpec)
+	require.EqualError(t, err, "failed to create instance: api error InsufficientInstanceCapacity: no capacity")
+	mockClient.AssertExpectations(t)
+}
+
+func withOptFns(n int) interface{} {
+	return mock.MatchedBy(func(optFns []func(*ec2.Options)) bool {
+		return len(optFns) == n
+	})
+}
+
+func httpAPIError(status int, code string) error {
+	return &smithyhttp.ResponseError{
+		Response: &smithyhttp.Response{Response: &http.Response{StatusCode: status}},
+		Err:      &smithy.GenericAPIError{Code: code, Message: code},
+	}
+}
+
+func TestWithoutCapacityRetries(t *testing.T) {
+	capacity := httpAPIError(500, "InsufficientInstanceCapacity")
+	throttle := httpAPIError(503, "RequestLimitExceeded")
+	require.True(t, retry.NewStandard().IsErrorRetryable(capacity), "the SDK retries capacity errors by default")
+
+	opts := ec2.Options{Retryer: retry.NewStandard()}
+	withoutCapacityRetries(&opts)
+	require.False(t, opts.Retryer.IsErrorRetryable(capacity))
+	require.True(t, opts.Retryer.IsErrorRetryable(throttle), "throttling must still be retried")
+	require.Equal(t, retry.NewStandard().MaxAttempts(), opts.Retryer.MaxAttempts())
+}
+
+func TestCreateRunningInstanceStopsOnOtherErrors(t *testing.T) {
+	ctx := context.Background()
+	awsCli, mockClient, runnerSpec := newFallbackTestCli(t)
+
+	mockClient.On("RunInstances", ctx, inSubnet("subnet-aaaaaaaa"), mock.Anything).Return(
+		(*ec2.RunInstancesOutput)(nil), &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "denied"}).Once()
+
+	_, err := awsCli.CreateRunningInstance(ctx, runnerSpec)
+	require.ErrorContains(t, err, "UnauthorizedOperation")
+	mockClient.AssertNotCalled(t, "RunInstances", ctx, inSubnet("subnet-bbbbbbbb"), mock.Anything)
+	mockClient.AssertExpectations(t)
 }

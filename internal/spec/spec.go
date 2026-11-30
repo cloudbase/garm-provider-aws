@@ -73,11 +73,16 @@ func newExtraSpecsFromBootstrapData(data params.BootstrapInstance) (*extraSpecs,
 		}
 	}
 
+	if spec.SubnetID != nil && len(spec.SubnetIDs) > 0 {
+		return nil, fmt.Errorf("subnet_id and subnet_ids are mutually exclusive")
+	}
+
 	return spec, nil
 }
 
 type extraSpecs struct {
 	SubnetID           *string          `json:"subnet_id,omitempty" jsonschema:"pattern=^subnet-(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{17})$,description=The ID of the subnet formatted as subnet-xxxxxxxxxxxxxxxxx."`
+	SubnetIDs          []string         `json:"subnet_ids,omitempty" jsonschema:"pattern=^subnet-(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{17})$,minItems=1,uniqueItems=true,description=Subnets to launch into in order of preference. If a subnet's Availability Zone has no capacity for the instance type the next subnet is tried. Mutually exclusive with subnet_id."`
 	SSHKeyName         *string          `json:"ssh_key_name,omitempty" jsonschema:"description=The name of the Key Pair to use for the instance."`
 	IAMInstanceProfile *string          `json:"iam_instance_profile,omitempty" jsonschema:"description=The IAM instance profile to associate with the instance."`
 	Iops               *int32           `json:"iops,omitempty" jsonschema:"description=Specifies the number of IOPS (Input/Output Operations Per Second) provisioned for the volume. Required for io1 and io2 volumes. Optional for gp3 volumes."`
@@ -129,6 +134,7 @@ type RunnerSpec struct {
 	BootstrapParams    params.BootstrapInstance
 	SecurityGroupIds   []string
 	SubnetID           string
+	SubnetIDs          []string
 	SSHKeyName         *string
 	IAMInstanceProfile *types.IamInstanceProfileSpecification
 	Iops               *int32
@@ -209,6 +215,10 @@ func (r *RunnerSpec) MergeExtraSpecs(extraSpecs *extraSpecs) {
 		r.SubnetID = *extraSpecs.SubnetID
 	}
 
+	if len(extraSpecs.SubnetIDs) > 0 {
+		r.SubnetIDs = extraSpecs.SubnetIDs
+	}
+
 	if extraSpecs.Iops != nil {
 		r.Iops = extraSpecs.Iops
 	}
@@ -246,6 +256,15 @@ func (r *RunnerSpec) MergeExtraSpecs(extraSpecs *extraSpecs) {
 			Arn: extraSpecs.IAMInstanceProfile,
 		}
 	}
+}
+
+// Subnets returns the subnets to launch into, in order of preference: SubnetIDs
+// when set, otherwise SubnetID alone.
+func (r *RunnerSpec) Subnets() []string {
+	if len(r.SubnetIDs) > 0 {
+		return r.SubnetIDs
+	}
+	return []string{r.SubnetID}
 }
 
 func (r *RunnerSpec) ComposeUserData() (string, error) {
