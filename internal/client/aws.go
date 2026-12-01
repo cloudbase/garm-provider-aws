@@ -17,12 +17,14 @@ package client
 
 import (
 	"context"
+	goerrors "errors"
 	"fmt"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/smithy-go"
 	"github.com/cloudbase/garm-provider-aws/config"
 	"github.com/cloudbase/garm-provider-aws/internal/spec"
 	"github.com/cloudbase/garm-provider-aws/internal/util"
@@ -263,12 +265,11 @@ func (a *AwsCli) CreateRunningInstance(ctx context.Context, spec *spec.RunnerSpe
 	}
 	root_volume := *images.Images[0].RootDeviceName
 
-	resp, err := a.client.RunInstances(ctx, &ec2.RunInstancesInput{
+	input := ec2.RunInstancesInput{
 		ImageId:            aws.String(spec.BootstrapParams.Image),
 		InstanceType:       types.InstanceType(spec.BootstrapParams.Flavor),
 		MaxCount:           aws.Int32(1),
 		MinCount:           aws.Int32(1),
-		SubnetId:           aws.String(spec.SubnetID),
 		SecurityGroupIds:   spec.SecurityGroupIds,
 		UserData:           aws.String(udata),
 		KeyName:            spec.SSHKeyName,
@@ -312,10 +313,75 @@ func (a *AwsCli) CreateRunningInstance(ctx context.Context, spec *spec.RunnerSpe
 				},
 			},
 		},
-	})
-	if err != nil {
-		return "", fmt.Errorf("failed to create instance: %w", err)
 	}
 
-	return *resp.Instances[0].InstanceId, nil
+	subnets := spec.Subnets()
+	var failures []string
+	var lastErr error
+	for i, subnetID := range subnets {
+		// A fresh copy per attempt: the SDK stores the idempotency token it
+		// generates in ClientToken, and reusing it with another subnet would be
+		// rejected as IdempotentParameterMismatch.
+		attempt := input
+		attempt.SubnetId = aws.String(subnetID)
+		var optFns []func(*ec2.Options)
+		if i < len(subnets)-1 {
+			optFns = append(optFns, withoutCapacityRetries)
+		}
+		resp, err := a.client.RunInstances(ctx, &attempt, optFns...)
+		if err == nil {
+			return *resp.Instances[0].InstanceId, nil
+		}
+		if !isSubnetCapacityError(err) {
+			return "", fmt.Errorf("failed to create instance: %w", err)
+		}
+		lastErr = err
+		if i < len(subnets)-1 {
+			failures = append(failures, fmt.Sprintf("subnet %s: %s", subnetID, err))
+		}
+	}
+
+	if len(subnets) == 1 {
+		return "", fmt.Errorf("failed to create instance: %w", lastErr)
+	}
+	return "", fmt.Errorf("failed to create instance: no capacity in any subnet: %s; subnet %s: %w",
+		strings.Join(failures, "; "), subnets[len(subnets)-1], lastErr)
+}
+
+// subnetCapacityErrorCodes are RunInstances errors that depend on the subnet or
+// its Availability Zone, so launching the same instance in another subnet may
+// succeed.
+var subnetCapacityErrorCodes = map[string]bool{
+	"InsufficientInstanceCapacity":      true,
+	"InsufficientFreeAddressesInSubnet": true,
+	// Returned when the instance type is not offered in the Availability Zone.
+	"Unsupported": true,
+}
+
+// capacityNoRetry hands capacity errors to the next subnet instead of the SDK's
+// retries: EC2 returns InsufficientInstanceCapacity as HTTP 500, which the
+// standard retryer would retry in the same subnet. Every other error,
+// throttling included, is retried as configured.
+type capacityNoRetry struct {
+	aws.RetryerV2
+}
+
+func (r capacityNoRetry) IsErrorRetryable(err error) bool {
+	return !isSubnetCapacityError(err) && r.RetryerV2.IsErrorRetryable(err)
+}
+
+// withoutCapacityRetries is applied to every attempt but the last, so the last
+// subnet (and a pool with a single subnet) keeps the default retry behavior.
+func withoutCapacityRetries(o *ec2.Options) {
+	if r, ok := o.Retryer.(aws.RetryerV2); ok {
+		o.Retryer = capacityNoRetry{r}
+	}
+}
+
+func isSubnetCapacityError(err error) bool {
+	var apiErr smithy.APIError
+	if goerrors.As(err, &apiErr) {
+		return subnetCapacityErrorCodes[apiErr.ErrorCode()]
+	}
+	return false
 }

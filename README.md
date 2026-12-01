@@ -104,6 +104,16 @@ To this end, this provider supports the following extra specs schema:
             "type": "string",
             "pattern": "^subnet-(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{17})$"
         },
+        "subnet_ids": {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "pattern": "^subnet-(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{17})$"
+            },
+            "minItems": 1,
+            "uniqueItems": true,
+            "description": "Subnets to launch into in order of preference. If a subnet's Availability Zone has no capacity for the instance type the next subnet is tried. Mutually exclusive with subnet_id."
+        },
         "ssh_key_name": {
             "type": "string",
             "description": "The name of the Key Pair to use for the instance."
@@ -234,6 +244,18 @@ garm-cli pool update --extra-specs='{"subnet_id":"subnet-0e7a29d5cf6e54789"}' <P
 ```
 
 You can also set a spec when creating a new pool, using the same flag.
+
+#### Falling back to other Availability Zones
+
+A subnet lives in a single Availability Zone, so with `subnet_id` a pool fails to create runners whenever that zone runs out of capacity for the instance type. Set `subnet_ids` instead to list several subnets, normally one per zone, in order of preference:
+
+```bash
+garm-cli pool update --extra-specs='{"subnet_ids":["subnet-0e7a29d5cf6e54789","subnet-0a0a0a0a0a0a0a0a0"]}' <POOL_ID>
+```
+
+Each new instance is tried in the first subnet. The provider moves on to the next subnet only when EC2 answers `InsufficientInstanceCapacity`, `InsufficientFreeAddressesInSubnet` or `Unsupported` (the instance type is not offered in that zone), and it does so without the SDK's usual retries of that error. Any other error fails the create right away. If every subnet fails, the error lists the reason for each one.
+
+A security group belongs to one VPC, so every subnet in `subnet_ids` must be in the same VPC as the pool's `security_group_ids`.
 
 Workers in that pool will be created taking into account the specs you set on the pool.
 
